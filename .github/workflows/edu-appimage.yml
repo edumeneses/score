@@ -524,6 +524,23 @@ jobs:
           chmod 700 "$T/run"
           chmod +x "$GITHUB_WORKSPACE/Score.AppImage"
           (cd "$T" && "$GITHUB_WORKSPACE/Score.AppImage" --appimage-extract > /dev/null) || exit 1
+          # The AppImage takes these from the host (ldd of every ELF in it); the
+          # runner image lacks some, libxcb-xinput0 among them (run 50357975019).
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            libdrm2 libegl1 libexpat1 libffi8 libgbm1 libglvnd0 libglx0 libjpeg-turbo8 \
+            libopengl0 libudev1 libv4l-0t64 libv4lconvert0t64 libwayland-client0 \
+            libwayland-cursor0 libwayland-egl1 libx11-6 libx11-xcb1 libxau6 libxcb1 \
+            libxcb-glx0 libxcb-randr0 libxcb-render0 libxcb-shape0 libxcb-shm0 \
+            libxcb-sync1 libxcb-xfixes0 libxcb-xinput0 libxcb-xkb1 libxdmcp6 \
+            libxkbcommon0 libxkbcommon-x11-0 > /dev/null || exit 1
+          MISSING=$(LD_LIBRARY_PATH="$T/squashfs-root/usr/lib" ldd "$T/squashfs-root/usr/bin/ossia-score" \
+                      | grep 'not found' | grep -vE 'libcu|libcudnn|libnpp|libnvinfer|libnvrtc' || true)
+          if [ -n "$MISSING" ]; then
+            echo "$MISSING"
+            echo "::error::ossia-score needs host libraries the runner does not have"
+            exit 1
+          fi
           export APPDIR="$T/squashfs-root" HOME="$T/home" XDG_CONFIG_HOME="$T/config" \
                  XDG_DATA_HOME="$T/data" XDG_CACHE_HOME="$T/cache" XDG_RUNTIME_DIR="$T/run" \
                  QT_QPA_PLATFORM=offscreen SCORE_AUDIO_BACKEND=dummy

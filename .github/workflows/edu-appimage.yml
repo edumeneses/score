@@ -68,10 +68,14 @@ on:
           - skip   # leave it out of this build, keep going
           - fail   # abort the whole build (fail-fast)
   schedule:
-    - cron: '0 */3 * * *'   # every 3h; skips quickly when nothing changed
+    # Every 3h; skips quickly when nothing changed. Off the top of the hour:
+    # GitHub delays and drops scheduled runs most at :00. On the 0 */3 cron
+    # only 2 or 3 runs a day started, and none after 2026-12-05.
+    - cron: '17 */3 * * *'
 
 permissions:
   contents: write
+  issues: write   # the "PRs left out of the build" issue, see the last step
 
 concurrency:
   group: edu-appimage
@@ -87,6 +91,10 @@ env:
   SUMMARY_NAME: edu-build-summary.md
   ADDON_OWNERS: ossia
   ADDON_PRS_NAME: edu-build-addon-prs.txt
+  # One line per PR left out on a merge conflict (score and add-ons), for the
+  # issue the last step keeps up to date.
+  SKIPPED_NAME: edu-build-skipped.txt
+  SKIPPED_ISSUE_TITLE: "edu-build: PRs left out of the build"
   # Space-separated PR numbers on ossia/score by other authors, merged while open.
   #   2302: jcelerier's mixer console + execution telemetry
   EXTRA_PRS: "2302"
@@ -330,6 +338,16 @@ jobs:
           done
           git submodule update --init --recursive
 
+          : > "$RUNNER_TEMP/$SKIPPED_NAME"
+          for R in "${SKIPPED[@]:-}"; do
+            [ -n "$R" ] || continue
+            if [[ "$R" =~ ^pr/([0-9]+)$ ]]; then
+              echo "${UPSTREAM}#${BASH_REMATCH[1]}"
+            else
+              echo "$R"
+            fi
+          done >> "$RUNNER_TEMP/$SKIPPED_NAME"
+
           # --- Summary for the release body ---------------------------------------
           describe_ref() {
             # pr/<N> -> "#N title (by author) (draft)" ; anything else -> the ref name.
@@ -429,6 +447,9 @@ jobs:
             git -C "$DIR" submodule update --init --recursive
             echo "::endgroup::"
           done < "$RUNNER_TEMP/$ADDON_PRS_NAME"
+          for P in "${SKIPPED[@]:-}"; do
+            [ -z "$P" ] || echo "$P"
+          done >> "$RUNNER_TEMP/$SKIPPED_NAME"
 
           describe() {
             local REPO=${1%#*} NUM=${1##*#}
@@ -451,6 +472,35 @@ jobs:
           fi
           cat "$RUNNER_TEMP/$SUMMARY_NAME"
 
+      # Anonymous pulls from Docker Hub failed twice on 2026-12-16 ("incorrect
+      # username or password", then "429 too many failed login attempts"). Pull
+      # the two base images from a mirror of Docker Hub's official images and
+      # point the build at the registry that answered.
+      - name: Base images from a mirror
+        if: steps.integrate.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          DOCKERFILE=cmake/Deployment/Linux/AppImage/Dockerfile.llvm
+          REG=""
+          for ATTEMPT in 1 2 3; do
+            for M in mirror.gcr.io/library public.ecr.aws/docker/library docker.io/library; do
+              if docker pull -q "$M/almalinux:9" && docker pull -q "$M/alpine:latest"; then
+                REG=$M
+                break 2
+              fi
+              echo "::warning::$M did not serve the base images (attempt $ATTEMPT)"
+            done
+            sleep 30
+          done
+          [ -n "$REG" ] || { echo "::error::No registry served almalinux:9 and alpine"; exit 1; }
+          echo "base images from $REG"
+          sed -i "s|^FROM almalinux:9\$|FROM $REG/almalinux:9|" "$DOCKERFILE"
+          sed -i "s|/build_folder alpine |/build_folder $REG/alpine |" ci/appimage.build.sh
+          grep -q "^FROM $REG/almalinux:9\$" "$DOCKERFILE" \
+            || echo "::warning::$DOCKERFILE has no 'FROM almalinux:9' line any more; its base image comes from Docker Hub"
+          grep -q "/build_folder $REG/alpine " ci/appimage.build.sh \
+            || echo "::warning::ci/appimage.build.sh has no 'alpine' container any more, or it changed"
+
       - name: Build
         if: steps.integrate.outputs.skip != 'true'
         env:
@@ -459,6 +509,36 @@ jobs:
         run: |
           export GITTAGNOV=master
           ./ci/appimage.build.sh
+
+      # A build that cannot start must not replace the published one. Extracted
+      # with --appimage-extract, which needs no FUSE; AppRun takes APPDIR from
+      # the AppImage runtime, so it is set by hand. The --no-gui run loads every
+      # plugin and then idles: timeout's 124 means it was still up.
+      - name: Launch test
+        if: steps.integrate.outputs.skip != 'true'
+        run: |
+          set -uo pipefail
+          # About 1 GB extracted: on /mnt with the build tree, / is short of room.
+          T=/mnt/work/launch
+          mkdir -p "$T/home" "$T/config" "$T/data" "$T/cache" "$T/run"
+          chmod 700 "$T/run"
+          chmod +x "$GITHUB_WORKSPACE/Score.AppImage"
+          (cd "$T" && "$GITHUB_WORKSPACE/Score.AppImage" --appimage-extract > /dev/null) || exit 1
+          export APPDIR="$T/squashfs-root" HOME="$T/home" XDG_CONFIG_HOME="$T/config" \
+                 XDG_DATA_HOME="$T/data" XDG_CACHE_HOME="$T/cache" XDG_RUNTIME_DIR="$T/run" \
+                 QT_QPA_PLATFORM=offscreen SCORE_AUDIO_BACKEND=dummy
+          if ! timeout 60 "$APPDIR/AppRun" --version; then
+            echo "::error::ossia-score --version failed"
+            exit 1
+          fi
+          timeout 120 "$APPDIR/AppRun" --no-gui --no-restore > "$T/no-gui.log" 2>&1
+          RC=$?
+          if [ "$RC" -ne 0 ] && [ "$RC" -ne 124 ]; then
+            tail -n 60 "$T/no-gui.log"
+            echo "::error::ossia-score --no-gui exited with $RC"
+            exit 1
+          fi
+          echo "launch test passed (--no-gui exit $RC)"
 
       - name: Stage artifacts
         if: steps.integrate.outputs.skip != 'true'
@@ -506,3 +586,59 @@ jobs:
             echo "failed_run=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           } > "$RUNNER_TEMP/$FAILED_NAME"
           gh release upload edu-build "$RUNNER_TEMP/$FAILED_NAME" --repo "$FORK" --clobber
+
+      # GitHub emails only when a run fails, and a PR left out on a conflict
+      # does not fail the run. An open issue on the fork lists those PRs and
+      # mentions me: created when the first one appears, commented on when the
+      # list changes, closed when every PR merges again. Last, and allowed to
+      # fail, so it can never mark a good build as failed.
+      - name: Report PRs left out
+        if: always() && steps.integrate.outcome == 'success' && steps.integrate.outputs.skip != 'true'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          LIST="$RUNNER_TEMP/$SKIPPED_NAME"
+          [ -f "$LIST" ] || : > "$LIST"
+          sort -u "$LIST" | sed '/^$/d' > "$LIST.sorted"
+          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          NUM=$(gh issue list --repo "$FORK" --state open --limit 100 --json number,title \
+                  -q '.[] | select(.title == $ENV.SKIPPED_ISSUE_TITLE) | .number' | head -n1) || NUM=""
+          NEW=$(paste -sd' ' "$LIST.sorted")
+          if [ -n "$NEW" ]; then
+            BODY="$RUNNER_TEMP/skipped-body.md"
+            {
+              echo "@edumeneses these PRs did not merge cleanly and are not in the AppImage of ${RUN_URL}:"
+              echo
+              while read -r P; do
+                TITLE=""
+                if [[ "$P" =~ ^([^#]+)#([0-9]+)$ ]]; then
+                  TITLE=$(gh pr view "${BASH_REMATCH[2]}" --repo "${BASH_REMATCH[1]}" \
+                            --json title -q .title 2>/dev/null || true)
+                fi
+                echo "- ${P}${TITLE:+ ${TITLE}}"
+              done < "$LIST.sorted"
+              echo
+              echo "Rebase them onto their base branch to bring them back. This issue closes once every PR merges again."
+              echo
+              echo "<!-- skipped: ${NEW} -->"
+            } > "$BODY"
+            if [ -z "$NUM" ]; then
+              gh issue create --repo "$FORK" --title "$SKIPPED_ISSUE_TITLE" --body-file "$BODY"
+            else
+              OLD=$(gh api "repos/$FORK/issues/$NUM" -q .body \
+                      | sed -n 's/^<!-- skipped: \(.*\) -->$/\1/p')
+              if [ "$OLD" != "$NEW" ]; then
+                gh api -X PATCH "repos/$FORK/issues/$NUM" -F "body=@$BODY" > /dev/null
+                gh api -X POST "repos/$FORK/issues/$NUM/comments" -F "body=@$BODY" > /dev/null
+                echo "issue #$NUM updated"
+              else
+                echo "issue #$NUM already lists these PRs"
+              fi
+            fi
+          elif [ -n "$NUM" ]; then
+            gh issue close "$NUM" --repo "$FORK" --comment "Every PR merged again in ${RUN_URL}."
+          else
+            echo "no PR left out"
+          fi

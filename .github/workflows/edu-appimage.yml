@@ -548,8 +548,9 @@ jobs:
             echo "::error::ossia-score --version failed"
             exit 1
           fi
-          timeout 120 "$APPDIR/AppRun" --no-gui --no-restore > "$T/no-gui.log" 2>&1
-          RC=$?
+          # Actions runs bash with -e: catch the status, 124 is the expected one.
+          RC=0
+          timeout 120 "$APPDIR/AppRun" --no-gui --no-restore > "$T/no-gui.log" 2>&1 || RC=$?
           if [ "$RC" -ne 0 ] && [ "$RC" -ne 124 ]; then
             tail -n 60 "$T/no-gui.log"
             echo "::error::ossia-score --no-gui exited with $RC"
